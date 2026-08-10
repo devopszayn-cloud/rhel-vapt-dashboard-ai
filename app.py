@@ -10,10 +10,6 @@ from typing import Any
 import pandas as pd
 import requests
 import streamlit as st
-try:
-    from groq import Groq
-except ImportError:
-    Groq = None
 
 API_BASE = "https://access.redhat.com/hydra/rest/securitydata"
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
@@ -146,7 +142,7 @@ def rollback_preview(kind: str) -> str:
     return "Vendor/application-specific rollback required — validate recovery method before change"
 
 
-def select_ai_context(df: pd.DataFrame, question: str, max_rows: int = 60) -> tuple[pd.DataFrame, str]:
+def select_ai_context(df: pd.DataFrame, question: str, max_rows: int = 25) -> tuple[pd.DataFrame, str]:
     q = (question or "").strip().lower()
     work = df.copy()
     reasons = []
@@ -207,37 +203,90 @@ def select_ai_context(df: pd.DataFrame, question: str, max_rows: int = 60) -> tu
     return work, "; ".join(reasons) if reasons else "broad dashboard context"
 
 
-def ai_context_text(df: pd.DataFrame) -> str:
+def ai_context_text(df: pd.DataFrame, max_chars: int = 12000) -> str:
     if df.empty:
         return "No dashboard rows matched the deterministic filters."
     cols = ["Finding ID", "Finding", "Host", "Severity", "Status", "CVEs", "RHSAs", "Remediation Type", "Vendor / Category", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command", "Assigned To", "Age"]
     cols = [c for c in cols if c in df.columns]
-    safe = df[cols].fillna("").astype(str).drop_duplicates()
-    return safe.to_csv(index=False)
+    safe = df[cols].fillna("").astype(str).drop_duplicates().head(25)
+    text = safe.to_csv(index=False)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n[Context truncated by dashboard safety limit]"
+    return text
 
 
-def ask_groq(api_key: str, model: str, question: str, context: str, history: list[dict[str, str]]) -> str:
-    if Groq is None:
-        raise RuntimeError("The groq package is not installed. Run: pip install groq")
-    client = Groq(api_key=api_key)
+PROVIDER_CONFIG = {
+    "Groq": {"base_url": "https://api.groq.com/openai/v1", "model": "llama-3.1-8b-instant", "secret": "GROQ_API_KEY"},
+    "OpenAI": {"base_url": "https://api.openai.com/v1", "model": "", "secret": "OPENAI_API_KEY"},
+    "Google Gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-3.6-flash", "secret": "GEMINI_API_KEY"},
+    "OpenRouter": {"base_url": "https://openrouter.ai/api/v1", "model": "", "secret": "OPENROUTER_API_KEY"},
+    "Ollama": {"base_url": "http://localhost:11434/v1", "model": "", "secret": "OLLAMA_API_KEY"},
+    "Custom (OpenAI-compatible)": {"base_url": "", "model": "", "secret": "AI_API_KEY"},
+}
+
+
+def secret_value(name: str) -> str:
+    try:
+        return str(st.secrets.get(name, "") or "")
+    except Exception:
+        return ""
+
+
+def build_ai_context(df: pd.DataFrame, question: str) -> tuple[pd.DataFrame, str, str]:
+    q = (question or "").lower()
+    if ("host" in q or "hosts" in q) and any(x in q for x in ["most", "top", "highest"]):
+        top = df.groupby("Host").agg(
+            Findings=("Finding ID", "size"),
+            Unique_Findings=("Finding ID", "nunique"),
+            Critical=("Severity", lambda s: int(s.map(normalize_severity).eq("Critical").sum())),
+            High=("Severity", lambda s: int(s.map(normalize_severity).isin(["High", "Important"]).sum())),
+        ).sort_values(["Findings", "Critical"], ascending=False).head(20).reset_index()
+        return top, "Python aggregation: top hosts", top.to_csv(index=False)
+    context_df, reason = select_ai_context(df, question, max_rows=25)
+    return context_df, reason, ai_context_text(context_df)
+
+
+def ask_llm(provider: str, api_key: str, model: str, base_url: str, question: str, context: str, history: list[dict[str, str]]) -> str:
+    if not model.strip():
+        raise RuntimeError("Enter a model name for the selected provider.")
+    if not base_url.strip():
+        raise RuntimeError("Enter an API Base URL for the selected provider.")
+    if provider != "Ollama" and not api_key.strip():
+        raise RuntimeError("Enter an API key or configure the provider key in Streamlit secrets.")
+
     system = """You are the read-only AI assistant inside a RHEL VAPT remediation dashboard.
 Use ONLY the supplied dashboard context for claims about hosts, findings, CVEs, RHSAs, severity, owners, commands, or status.
 Never invent an RHSA, fixed package version, reboot requirement, transaction ID, or host state.
 If the context does not contain the answer, say what is missing and recommend the exact verification step.
 Treat Preview Command as non-executing guidance. A rollback preview containing <transaction_id> is only a template; explain that the real ID exists after a DNF transaction.
 Do not claim that a host is patched or vulnerable merely because a CVE/RHSA appears in the VAPT sheet.
-Keep answers concise, operational, and suitable for Linux administrators. Prefer tables/bullets when useful.
+Keep answers concise, operational, and suitable for Linux administrators.
 Do not provide destructive commands or commands that bypass approval controls.
 """
-    messages=[{"role":"system","content":system}]
-    for m in history[-6:]:
-        if m.get("role") in {"user","assistant"}:
-            messages.append({"role":m["role"],"content":m["content"]})
-    messages.append({"role":"user","content":f"Question:\n{question}\n\nDashboard context (CSV):\n{context}"})
-    completion = client.chat.completions.create(
-        model=model, messages=messages, temperature=0.1, max_tokens=1200
-    )
-    return completion.choices[0].message.content or "No response returned."
+    messages = [{"role": "system", "content": system}]
+    for m in history[-4:]:
+        if m.get("role") in {"user", "assistant"}:
+            content = str(m.get("content", ""))[:2500]
+            messages.append({"role": m["role"], "content": content})
+    messages.append({"role": "user", "content": f"Question:\n{question}\n\nDashboard context:\n{context}"})
+
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if provider == "OpenRouter":
+        headers["X-OpenRouter-Title"] = "RHEL VAPT Remediation Dashboard"
+
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+    payload = {"model": model.strip(), "messages": messages, "temperature": 0.1, "max_tokens": 1000}
+    response = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+    if not response.ok:
+        body = response.text[:1200]
+        raise RuntimeError(f"{provider} returned HTTP {response.status_code}: {body}")
+    data = response.json()
+    try:
+        return data["choices"][0]["message"]["content"] or "No response returned."
+    except Exception as exc:
+        raise RuntimeError(f"Unexpected {provider} response format: {json.dumps(data)[:1000]}") from exc
 
 
 @st.cache_data(show_spinner=False)
@@ -385,13 +434,29 @@ with st.sidebar:
     st.caption("The dashboard creates preview commands only. Validate applicability and approvals before making production changes.")
     st.divider()
     st.header("AI Assistant")
-    default_key = ""
-    try:
-        default_key = st.secrets.get("GROQ_API_KEY", "")
-    except Exception:
-        default_key = ""
-    groq_api_key = st.text_input("Groq API key", value=default_key, type="password", help="For Streamlit Cloud, store this as GROQ_API_KEY in App secrets instead of typing it each session.")
-    groq_model = st.selectbox("Groq model", ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"], index=0)
+    ai_provider = st.selectbox("AI Provider", list(PROVIDER_CONFIG.keys()), index=0)
+    provider_defaults = PROVIDER_CONFIG[ai_provider]
+    default_key = secret_value(provider_defaults["secret"])
+    ai_api_key = st.text_input(
+        "API Key",
+        value=default_key,
+        type="password",
+        help=f"Optional for local Ollama. For Streamlit Cloud, store the key as {provider_defaults['secret']} in App secrets.",
+    )
+    ai_model = st.text_input(
+        "Model",
+        value=provider_defaults["model"],
+        placeholder="Enter any model ID supported by this provider",
+        key=f"ai_model_{ai_provider}",
+    )
+    ai_base_url = st.text_input(
+        "API Base URL",
+        value=provider_defaults["base_url"],
+        placeholder="https://your-provider.example/v1",
+        key=f"ai_base_url_{ai_provider}",
+        help="You can override the endpoint. Custom endpoints must support OpenAI-compatible chat completions.",
+    )
+    st.caption("The dashboard is model-agnostic: choose a provider or use any OpenAI-compatible endpoint and model ID.")
 
 if uploaded is not None:
     file_bytes = uploaded.getvalue()
@@ -529,7 +594,7 @@ with tabs[3]:
 
 with tabs[4]:
     st.subheader("AI Assistant")
-    st.caption("Ask natural-language questions about the uploaded VAPT data. Python narrows the relevant rows first; only that context is sent to Groq.")
+    st.caption("Ask natural-language questions about the uploaded VAPT data. Python filters or aggregates first; only a small, relevant context is sent to the selected AI provider.")
     if "ai_messages" not in st.session_state:
         st.session_state.ai_messages = []
 
@@ -554,19 +619,15 @@ with tabs[4]:
         with st.chat_message("user"):
             st.markdown(question)
         st.session_state.ai_messages.append({"role": "user", "content": question})
-        context_df, filter_reason = select_ai_context(detail_df, question)
+        context_df, filter_reason, context_text = build_ai_context(detail_df, question)
         with st.expander(f"Context selected: {len(context_df)} row(s) · {filter_reason}"):
-            preview_cols = ["Finding ID", "Finding", "Host", "Severity", "CVEs", "RHSAs", "Remediation Type", "Assigned To"]
-            st.dataframe(context_df[preview_cols].head(60), use_container_width=True, hide_index=True)
-        if not groq_api_key:
-            answer = "Add a Groq API key in the sidebar (or set `GROQ_API_KEY` in Streamlit secrets) to enable AI responses. The dashboard filtering and context selection are already working."
-        else:
-            try:
-                with st.spinner("Analyzing selected VAPT context..."):
-                    prior = st.session_state.ai_messages[:-1]
-                    answer = ask_groq(groq_api_key, groq_model, question, ai_context_text(context_df), prior)
-            except Exception as exc:
-                answer = f"AI request failed: {exc}"
+            st.dataframe(context_df.head(25), use_container_width=True, hide_index=True)
+        try:
+            with st.spinner(f"Analyzing with {ai_provider} / {ai_model or 'selected model'}..."):
+                prior = st.session_state.ai_messages[:-1]
+                answer = ask_llm(ai_provider, ai_api_key, ai_model, ai_base_url, question, context_text, prior)
+        except Exception as exc:
+            answer = f"AI request failed: {exc}"
         with st.chat_message("assistant"):
             st.markdown(answer)
         st.session_state.ai_messages.append({"role": "assistant", "content": answer})
@@ -590,4 +651,4 @@ with tabs[6]:
     st.dataframe(no_refs[["Finding ID", "Finding", "Host", "Severity", "Remediation Type", "Vendor / Category", "Original Solution"]], use_container_width=True, hide_index=True)
 
 st.divider()
-st.caption("RHEL VAPT Dashboard · Read-only remediation planning + Groq AI Assistant · API results cached for one hour")
+st.caption("RHEL VAPT Dashboard · Read-only remediation planning + provider-agnostic AI Assistant · API results cached for one hour")

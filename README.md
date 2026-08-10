@@ -11,9 +11,6 @@ A local Streamlit dashboard for uploading organizational VAPT CSV files and turn
 - Search by host, CVE, RHSA, finding, severity, owner, or remediation type
 - On-demand Red Hat CVE and CSAF/RHSA lookup
 - Generate safe `dnf --assumeno` preview commands
-- Show DNF transaction rollback preview templates
-- Groq-powered AI Assistant for natural-language VAPT questions
-- Deterministic dataframe filtering before any context is sent to the LLM
 - Export enriched remediation queues and host-specific plans
 
 ## Run locally
@@ -73,26 +70,3 @@ The app is read-only. Generated DNF commands use `--assumeno` and are intended a
 - Approval workflow and canary patch groups
 - Jira/ServiceNow ticket synchronization
 - Vendor advisory integrations for Cisco, VMware, Apache, Node.js, Azul, and others
-
-## AI Assistant (Groq)
-
-1. Create a Groq API key in the Groq console.
-2. For local testing, enter it in the dashboard sidebar.
-3. For Streamlit Community Cloud, open **App settings → Secrets** and add:
-
-```toml
-GROQ_API_KEY = "your-key-here"
-```
-
-The key is not included in this project. The assistant first filters the uploaded dataframe in Python and sends only the selected context rows to Groq. It is read/generate-only and cannot execute SSH, patching, reboot, or rollback actions.
-
-Default model: `llama-3.1-8b-instant`. The UI also offers `llama-3.3-70b-versatile`; availability and rate limits are controlled by Groq.
-
-### Example AI questions
-
-- Which critical findings have no RHSA?
-- Which hosts have the most findings?
-- Show findings for 172.21.4.50.
-- Summarize RHEL package remediation work.
-- Which findings need configuration remediation?
-- Explain the rollback preview for this host.
