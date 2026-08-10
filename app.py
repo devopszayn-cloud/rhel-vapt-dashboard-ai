@@ -417,6 +417,105 @@ def extract_rhsa_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+
+def list_field_values(series: pd.Series) -> list[str]:
+    values: set[str] = set()
+    for raw in series.fillna("").astype(str):
+        for item in raw.split(","):
+            item = item.strip()
+            if item:
+                values.add(item)
+    return sorted(values)
+
+
+def reboot_expectation(df: pd.DataFrame) -> str:
+    text = " ".join(
+        df[["Finding", "Description", "Original Solution", "Recommended Action"]]
+        .fillna("").astype(str).agg(" ".join, axis=1).tolist()
+    ).lower()
+    kernel_terms = ["kernel", "linux-firmware", "microcode"]
+    core_terms = ["glibc", "systemd", "dbus", "openssl-libs"]
+    if any(term in text for term in kernel_terms):
+        return "Reboot likely — verify with `dnf needs-restarting -r` after patching"
+    if any(term in text for term in core_terms):
+        return "Service restart or reboot may be required — host verification needed"
+    if df["Remediation Type"].eq("RHEL Package").any():
+        return "Unknown until host verification — run `dnf needs-restarting -r` after patching"
+    return "No OS reboot expected from configuration-only findings; validate affected services"
+
+
+def consolidated_patch_preview(rhsas: list[str], cves: list[str]) -> str:
+    separator = " \\" + "\n  "
+    if rhsas:
+        flags = separator.join(f"--advisory={x}" for x in rhsas)
+        return "sudo dnf upgrade --assumeno " + "\\" + "\n  " + flags
+    if cves:
+        flags = separator.join(f"--cve={x}" for x in cves)
+        return "sudo dnf upgrade --assumeno " + "\\" + "\n  " + flags
+    return "No RHSA/CVE package identifiers are available for a consolidated DNF preview."
+
+
+def consolidated_patch_execute(rhsas: list[str], cves: list[str]) -> str:
+    separator = " \\" + "\n  "
+    if rhsas:
+        flags = separator.join(f"--advisory={x}" for x in rhsas)
+        return "sudo dnf upgrade -y " + "\\" + "\n  " + flags
+    if cves:
+        flags = separator.join(f"--cve={x}" for x in cves)
+        return "sudo dnf upgrade -y " + "\\" + "\n  " + flags
+    return "No executable DNF command generated."
+
+
+def redhat_enrichment_rows(cves: list[str]) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    for cve in cves:
+        result = fetch_cve(cve)
+        if result.ok and isinstance(result.data, dict):
+            summary = extract_cve_summary(result.data)
+            rows.append({
+                "CVE": cve,
+                "Lookup Status": "Verified from Red Hat",
+                "Red Hat Severity": summary.get("Red Hat Severity", "Unknown"),
+                "CVSS3": summary.get("CVSS3", ""),
+                "Associated RHSAs": summary.get("Advisories", ""),
+                "Fixed Packages / NEVRA": summary.get("Fixed Packages", ""),
+                "Affected Products": summary.get("Affected Products", ""),
+                "Public Date": summary.get("Public Date", ""),
+                "Mitigation": summary.get("Mitigation", ""),
+                "Lookup Error": "",
+            })
+        else:
+            rows.append({
+                "CVE": cve,
+                "Lookup Status": "Lookup failed / needs review",
+                "Red Hat Severity": "",
+                "CVSS3": "",
+                "Associated RHSAs": "",
+                "Fixed Packages / NEVRA": "",
+                "Affected Products": "",
+                "Public Date": "",
+                "Mitigation": "",
+                "Lookup Error": result.error or "Unknown error",
+            })
+    return pd.DataFrame(rows)
+
+
+def host_patch_plan_dataframe(host_df: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for _, row in host_df.drop_duplicates(subset=["Finding ID", "CVEs", "RHSAs"]).iterrows():
+        rows.append({
+            "Finding ID": row["Finding ID"],
+            "Finding": row["Finding"],
+            "Severity": normalize_severity(row["Severity"]),
+            "CVEs": row["CVEs"],
+            "RHSAs": row["RHSAs"],
+            "Remediation Type": row["Remediation Type"],
+            "Recommended Action": row["Recommended Action"],
+            "Verify": row["Verification Command"],
+        })
+    return pd.DataFrame(rows)
+
 def csv_download(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False).encode("utf-8")
 
@@ -513,7 +612,7 @@ m6.metric("Needs manual/config", int(detail_df["Remediation Type"].ne("RHEL Pack
 
 st.caption(f"Loaded **{source_label}** · {len(raw_df)} source rows · parsed {datetime.now().strftime('%Y-%m-%d %H:%M')}")
 
-tabs = st.tabs(["Overview", "Remediation Queue", "Host View", "CVE / RHSA Lookup", "AI Assistant", "Source Findings", "Data Quality"])
+tabs = st.tabs(["Overview", "Remediation Queue", "Host Remediation", "CVE / RHSA Intelligence", "AI Assistant", "Source Findings", "Data Quality"])
 
 with tabs[0]:
     left, right = st.columns(2)
@@ -543,20 +642,91 @@ with tabs[1]:
     st.download_button("Download enriched remediation CSV", data=csv_download(filtered), file_name="enriched_vapt_remediation.csv", mime="text/csv")
 
 with tabs[2]:
-    st.subheader("Host-centric view")
+    st.subheader("Host-centric remediation")
     host = st.selectbox("Select a host", sorted(detail_df["Host"].unique()))
-    host_df = detail_df[detail_df["Host"] == host]
-    c1, c2, c3, c4 = st.columns(4)
+    host_df = detail_df[detail_df["Host"] == host].copy()
+    host_cves = list_field_values(host_df["CVEs"])
+    host_rhsas = list_field_values(host_df["RHSAs"])
+    package_rows = host_df[host_df["Remediation Type"].eq("RHEL Package")]
+
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Findings", host_df["Finding ID"].nunique())
-    c2.metric("CVEs", len({x.strip() for v in host_df["CVEs"] for x in v.split(",") if x.strip()}))
-    c3.metric("RHSAs", len({x.strip() for v in host_df["RHSAs"] for x in v.split(",") if x.strip()}))
-    c4.metric("Package findings", int(host_df["Remediation Type"].eq("RHEL Package").sum()))
-    st.dataframe(host_df[["Finding ID", "Finding", "Severity", "CVEs", "RHSAs", "Remediation Type", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command"]], use_container_width=True, hide_index=True)
-    plan = host_df[["Finding ID", "Finding", "Severity", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command"]].drop_duplicates()
+    c2.metric("CVEs", len(host_cves))
+    c3.metric("RHSAs", len(host_rhsas))
+    c4.metric("Package findings", package_rows["Finding ID"].nunique())
+    c5.metric("Config/manual", host_df.loc[~host_df["Remediation Type"].eq("RHEL Package"), "Finding ID"].nunique())
+
+    st.info(f"**Reboot expectation:** {reboot_expectation(host_df)}")
+
+    st.markdown("#### Findings on this host")
+    st.dataframe(
+        host_df[["Finding ID", "Finding", "Severity", "CVEs", "RHSAs", "Remediation Type", "Mapping Confidence", "Recommended Action"]],
+        use_container_width=True, hide_index=True, height=360
+    )
+
+    st.markdown("#### Consolidated host patch plan")
+    if package_rows.empty:
+        st.warning("This host has no RHEL package findings in the uploaded sheet. Configuration/vendor remediation remains manual.")
+    else:
+        st.caption(f"Consolidates {len(host_rhsas)} unique RHSA(s) and {len(host_cves)} CVE(s) from this host. Applicability must still be verified on the machine.")
+        precheck = """sudo dnf repolist --enabled
+sudo dnf check-update
+systemctl --failed
+df -h /
+uname -r"""
+        st.markdown("**1. Pre-check**")
+        st.code(precheck, language="bash")
+        st.markdown("**2. Patch preview — non-executing**")
+        st.code(consolidated_patch_preview(host_rhsas, host_cves), language="bash")
+        with st.expander("Show execution reference (does not run from this dashboard)"):
+            st.warning("Use only after change approval, host applicability checks, backup/recovery readiness, and maintenance-window confirmation.")
+            st.code(consolidated_patch_execute(host_rhsas, host_cves), language="bash")
+        st.markdown("**3. Post-patch verification**")
+        st.code("""sudo dnf needs-restarting -r
+systemctl --failed
+uname -r
+sudo dnf history list | head -20""", language="bash")
+        st.markdown("**4. Rollback preview**")
+        st.code("""sudo dnf history info <transaction_id>
+sudo dnf history undo <transaction_id> --assumeno""", language="bash")
+        st.caption("The actual transaction ID exists only after the patch transaction. DNF undo is not a guaranteed full-system rollback for kernel/core-system changes.")
+
+    st.markdown("#### Red Hat CVE → RHSA → fixed package intelligence")
+    if not host_cves:
+        st.info("No CVEs were extracted for this host.")
+    else:
+        if st.button("Verify this host's CVEs with Red Hat", key=f"enrich_host_{host}", type="primary"):
+            with st.spinner(f"Looking up {len(host_cves)} CVE(s) in Red Hat security data..."):
+                st.session_state[f"host_enrichment_{host}"] = redhat_enrichment_rows(host_cves[:40])
+        enriched = st.session_state.get(f"host_enrichment_{host}")
+        if isinstance(enriched, pd.DataFrame) and not enriched.empty:
+            st.dataframe(enriched, use_container_width=True, hide_index=True, height=330)
+            st.download_button("Download verified Red Hat enrichment", csv_download(enriched), f"{host.replace('.', '_')}_redhat_enrichment.csv", "text/csv", key=f"dl_enrich_{host}")
+        else:
+            st.caption("Click verification to fetch authoritative Red Hat severity, associated RHSAs, affected products, and fixed package/NEVRA data for the extracted CVEs.")
+
+    plan = host_patch_plan_dataframe(host_df)
     st.download_button("Export host remediation plan", csv_download(plan), f"{host.replace('.', '_')}_remediation_plan.csv", "text/csv")
 
 with tabs[3]:
-    st.subheader("Official Red Hat security-data lookup")
+    st.subheader("CVE → RHSA → fixed RPM intelligence")
+    st.caption("Verify extracted CVEs against Red Hat security data. Results show official Red Hat severity, associated advisories, affected products, and fixed package/NEVRA data when published.")
+    b1, b2 = st.columns([1, 3])
+    with b1:
+        bulk_limit = st.number_input("Bulk lookup limit", min_value=1, max_value=100, value=min(25, max(1, len(unique_cves))), step=1)
+    with b2:
+        st.write("")
+        st.write("")
+        if st.button("Verify extracted CVEs", type="primary", disabled=not bool(unique_cves)):
+            with st.spinner(f"Querying Red Hat for up to {bulk_limit} CVEs..."):
+                st.session_state["bulk_redhat_enrichment"] = redhat_enrichment_rows(unique_cves[:int(bulk_limit)])
+    bulk_enriched = st.session_state.get("bulk_redhat_enrichment")
+    if isinstance(bulk_enriched, pd.DataFrame) and not bulk_enriched.empty:
+        st.dataframe(bulk_enriched, use_container_width=True, hide_index=True, height=360)
+        st.download_button("Download CVE/RHSA/fixed-package enrichment", csv_download(bulk_enriched), "redhat_cve_enrichment.csv", "text/csv")
+
+    st.divider()
+    st.markdown("#### Single CVE / RHSA lookup")
     lookup_type = st.radio("Lookup", ["CVE", "RHSA"], horizontal=True)
     if lookup_type == "CVE":
         default_cve = unique_cves[0] if unique_cves else "CVE-2024-6387"
