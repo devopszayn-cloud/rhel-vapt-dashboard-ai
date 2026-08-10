@@ -359,42 +359,134 @@ def normalize_severity(value: str) -> str:
     return {"Important": "High", "Moderate": "Medium"}.get(value, value if value else "Unknown")
 
 
-def extract_cve_summary(data: dict[str, Any]) -> dict[str, Any]:
-    releases = data.get("AffectedRelease") or []
-    states = data.get("PackageState") or []
-    advisories = []
-    fixed_packages = []
-    products = []
-    for release in releases:
-        product = release.get("ProductName")
-        if product:
-            products.append(product)
-        advisory = release.get("Advisory") or release.get("AdvisoryName")
-        if isinstance(advisory, dict):
-            advisory = advisory.get("Name") or advisory.get("URL")
-        if advisory:
-            match = RHSA_RE.search(str(advisory))
-            advisories.append(match.group(0).upper() if match else str(advisory))
-        package = release.get("Package")
-        if package:
-            fixed_packages.append(str(package))
-    for state in states:
-        product = state.get("ProductName")
-        if product:
-            products.append(product)
-    cvss3 = data.get("CVSS3") or {}
-    return {
-        "CVE": data.get("name") or data.get("CVE") or "",
-        "Red Hat Severity": data.get("ThreatSeverity") or "Unknown",
-        "Public Date": data.get("PublicDate") or "",
-        "CVSS3": cvss3.get("CVSS3BaseScore") or cvss3.get("score") or "",
-        "CWE": data.get("CWE") or "",
-        "Advisories": ", ".join(sorted(set(advisories))),
-        "Fixed Packages": ", ".join(sorted(set(fixed_packages))),
-        "Affected Products": "; ".join(sorted(set(products))),
-        "Mitigation": data.get("Mitigation") or "",
-    }
+def _first_value(mapping: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    """Return the first present, non-empty value across common Red Hat key variants."""
+    for key in keys:
+        if key in mapping and mapping[key] not in (None, "", [], {}):
+            return mapping[key]
+    return default
 
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        return "; ".join(_as_text(v) for v in value if _as_text(v))
+    if isinstance(value, dict):
+        # Mitigation and similar fields can occasionally be structured.
+        for key in ("value", "text", "description", "statement"):
+            if value.get(key):
+                return str(value[key])
+        return str(value)
+    return str(value)
+
+
+def extract_cve_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize Red Hat Security Data API CVE JSON into dashboard-friendly fields.
+
+    Red Hat's CVE object uses CamelCase top-level fields such as AffectedRelease
+    and PackageState, while nested objects commonly use snake_case keys such as
+    product_name, advisory, package, package_name and fix_state.  This parser
+    accepts both forms so older/newer response variants do not silently produce
+    empty enrichment rows.
+    """
+    releases = _first_value(data, "AffectedRelease", "affected_release", default=[]) or []
+    states = _first_value(data, "PackageState", "package_state", default=[]) or []
+    if isinstance(releases, dict):
+        releases = [releases]
+    if isinstance(states, dict):
+        states = [states]
+
+    advisories: set[str] = set()
+    fixed_packages: set[str] = set()
+    products: set[str] = set()
+    package_states: set[str] = set()
+
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        product = _first_value(release, "product_name", "ProductName", "product", "Product")
+        if product:
+            products.add(str(product))
+
+        advisory = _first_value(release, "advisory", "Advisory", "advisory_name", "AdvisoryName")
+        if isinstance(advisory, dict):
+            advisory = _first_value(advisory, "name", "Name", "id", "ID", "url", "URL")
+        if advisory:
+            matches = RHSA_RE.findall(str(advisory))
+            if matches:
+                advisories.update(x.upper() for x in matches)
+            else:
+                advisories.add(str(advisory))
+
+        package = _first_value(release, "package", "Package", "package_name", "PackageName")
+        if isinstance(package, dict):
+            package = _first_value(package, "name", "Name", "nevra", "NEVRA", "value")
+        if package:
+            fixed_packages.add(str(package))
+
+    for state in states:
+        if not isinstance(state, dict):
+            continue
+        product = _first_value(state, "product_name", "ProductName", "product", "Product")
+        package = _first_value(state, "package_name", "PackageName", "package", "Package")
+        fix_state = _first_value(state, "fix_state", "FixState", "state", "State")
+        if product:
+            products.add(str(product))
+        details = " | ".join(str(x) for x in (product, package, fix_state) if x)
+        if details:
+            package_states.add(details)
+
+    cvss3 = _first_value(data, "CVSS3", "cvss3", default={}) or {}
+    if not isinstance(cvss3, dict):
+        cvss3 = {}
+    cvss3_score = _first_value(
+        cvss3,
+        "cvss3_base_score", "CVSS3BaseScore", "base_score", "score", "Score",
+        default="",
+    )
+
+    severity = _first_value(data, "ThreatSeverity", "threat_severity", "severity", "Severity", default="")
+    public_date = _first_value(data, "PublicDate", "public_date", "published", "Published", default="")
+    cwe = _first_value(data, "CWE", "cwe", default="")
+    mitigation = _as_text(_first_value(data, "Mitigation", "mitigation", default=""))
+    cve_name = _first_value(data, "name", "CVE", "cve", "id", default="")
+
+    useful = bool(
+        severity or public_date or cvss3_score or advisories or fixed_packages or products or package_states
+    )
+
+    if advisories and fixed_packages:
+        remediation_status = "Fix released"
+    elif advisories:
+        remediation_status = "Advisory found"
+    elif package_states:
+        state_text = " ".join(package_states).lower()
+        if "not affected" in state_text:
+            remediation_status = "Package state available / not affected entry present"
+        elif "will not fix" in state_text or "fix deferred" in state_text:
+            remediation_status = "Package state available / no released fix identified"
+        else:
+            remediation_status = "Package state available / no released RHSA identified"
+    elif useful:
+        remediation_status = "CVE found / no released RHEL fix identified"
+    else:
+        remediation_status = "No usable Red Hat CVE data returned"
+
+    return {
+        "CVE": str(cve_name),
+        "Red Hat Severity": str(severity) if severity else "Unknown",
+        "Public Date": str(public_date),
+        "CVSS3": str(cvss3_score),
+        "CWE": _as_text(cwe),
+        "Advisories": ", ".join(sorted(advisories)),
+        "Fixed Packages": ", ".join(sorted(fixed_packages)),
+        "Affected Products": "; ".join(sorted(products)),
+        "Package States": "; ".join(sorted(package_states)),
+        "Mitigation": mitigation,
+        "Remediation Status": remediation_status,
+        "Has Useful Data": useful,
+    }
 
 def extract_rhsa_summary(data: dict[str, Any]) -> dict[str, Any]:
     doc = data.get("document", {})
@@ -473,33 +565,37 @@ def redhat_enrichment_rows(cves: list[str]) -> pd.DataFrame:
         result = fetch_cve(cve)
         if result.ok and isinstance(result.data, dict):
             summary = extract_cve_summary(result.data)
+            useful = bool(summary.get("Has Useful Data"))
             rows.append({
                 "CVE": cve,
-                "Lookup Status": "Verified from Red Hat",
+                "Lookup Status": "Verified — Red Hat data parsed" if useful else "No usable Red Hat data / needs review",
+                "Remediation Status": summary.get("Remediation Status", ""),
                 "Red Hat Severity": summary.get("Red Hat Severity", "Unknown"),
                 "CVSS3": summary.get("CVSS3", ""),
                 "Associated RHSAs": summary.get("Advisories", ""),
-                "Fixed Packages / NEVRA": summary.get("Fixed Packages", ""),
+                "Fixed Packages / src.rpm": summary.get("Fixed Packages", ""),
                 "Affected Products": summary.get("Affected Products", ""),
+                "Package States": summary.get("Package States", ""),
                 "Public Date": summary.get("Public Date", ""),
                 "Mitigation": summary.get("Mitigation", ""),
-                "Lookup Error": "",
+                "Lookup Error": "" if useful else "HTTP response succeeded, but no recognized Red Hat CVE fields were parsed.",
             })
         else:
             rows.append({
                 "CVE": cve,
                 "Lookup Status": "Lookup failed / needs review",
+                "Remediation Status": "Lookup failed",
                 "Red Hat Severity": "",
                 "CVSS3": "",
                 "Associated RHSAs": "",
-                "Fixed Packages / NEVRA": "",
+                "Fixed Packages / src.rpm": "",
                 "Affected Products": "",
+                "Package States": "",
                 "Public Date": "",
                 "Mitigation": "",
                 "Lookup Error": result.error or "Unknown error",
             })
     return pd.DataFrame(rows)
-
 
 def host_patch_plan_dataframe(host_df: pd.DataFrame) -> pd.DataFrame:
     rows = []
