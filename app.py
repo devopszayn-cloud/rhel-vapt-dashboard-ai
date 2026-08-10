@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+import io
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+import requests
+import streamlit as st
+try:
+    from groq import Groq
+except ImportError:
+    Groq = None
+
+API_BASE = "https://access.redhat.com/hydra/rest/securitydata"
+CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
+RHSA_RE = re.compile(r"RHSA-\d{4}:\d+", re.IGNORECASE)
+IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+SEVERITY_ORDER = ["Critical", "High", "Important", "Medium", "Moderate", "Low", "Unknown"]
+SEVERITY_RANK = {name.lower(): i for i, name in enumerate(SEVERITY_ORDER)}
+
+CONFIG_RULES = {
+    "TLS / Cipher Configuration": ["tls", "cipher", "sweet32", "ssl medium"],
+    "Certificate Management": ["certificate", "self-signed", "wrong hostname", "expired"],
+    "Authentication Configuration": ["password authentication", "unprotected by password", "nla not required"],
+    "Web Security Header": ["hsts", "clickjacking", "x-frame-options"],
+    "Information Exposure": ["statistics page", "timestamp request", "date disclosure"],
+    "SNMP Configuration": ["snmp security", "community string"],
+}
+
+VENDOR_RULES = {
+    "Cisco": ["cisco", "ios xe"],
+    "VMware": ["vmware", "vcenter", "esxi"],
+    "Apache": ["tomcat", "apache"],
+    "Azul": ["azul", "zulu java"],
+    "Node.js": ["node.js", "nodejs"],
+    "Redis": ["redis"],
+}
+
+MANUAL_FIXES = {
+    "TLS / Cipher Configuration": "Disable TLS 1.0/1.1 and weak ciphers; permit TLS 1.2+ using an approved cipher policy.",
+    "Certificate Management": "Replace the certificate with a trusted, valid certificate matching the service hostname; deploy the full chain.",
+    "Authentication Configuration": "Enable strong authentication, restrict network exposure, and verify access controls before closure.",
+    "Web Security Header": "Configure the required HTTP security header and validate it from an external client.",
+    "Information Exposure": "Restrict or disable the exposed service/endpoint and verify that unauthenticated users cannot retrieve the information.",
+    "SNMP Configuration": "Use SNMPv3 with authentication and privacy; remove default or weak community strings and restrict source networks.",
+}
+
+st.set_page_config(page_title="RHEL VAPT Remediation Dashboard", page_icon="🛡️", layout="wide")
+
+st.markdown(
+    """
+<style>
+.block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
+[data-testid="stMetric"] {background: #ffffff; border: 1px solid #e6e9ef; padding: 14px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.04);}
+[data-testid="stMetricLabel"] {font-weight: 600;}
+.hero {padding: 18px 22px; border-radius: 15px; background: linear-gradient(110deg,#151515,#303030); color: white; margin-bottom: 16px;}
+.hero h1 {margin:0; font-size:1.75rem;}
+.hero p {margin:.35rem 0 0 0; color:#e7e7e7;}
+.small-note {font-size:.86rem; color:#5c6677;}
+.status-ready {color:#087f5b; font-weight:700;}
+.status-review {color:#b26a00; font-weight:700;}
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+@dataclass
+class APIResult:
+    ok: bool
+    data: dict[str, Any] | list[Any] | None = None
+    error: str | None = None
+
+
+def unique_matches(pattern: re.Pattern, text: str) -> list[str]:
+    return sorted({m.upper() for m in pattern.findall(text or "")})
+
+
+def split_hosts(value: Any) -> list[str]:
+    if pd.isna(value):
+        return []
+    text = str(value)
+    ips = IP_RE.findall(text)
+    if ips:
+        return list(dict.fromkeys(ips))
+    return [x.strip() for x in re.split(r"[,;\n]", text) if x.strip()]
+
+
+def classify(name: str, description: str, solution: str, rhsas: list[str]) -> tuple[str, str]:
+    text = " ".join([name, description, solution]).lower()
+    for category, needles in CONFIG_RULES.items():
+        if any(n in text for n in needles):
+            return "Configuration", category
+    if rhsas or "rhel" in text or "red hat enterprise linux" in text:
+        return "RHEL Package", "Red Hat"
+    for vendor, needles in VENDOR_RULES.items():
+        if any(n in text for n in needles):
+            return "Third-party / Vendor", vendor
+    return "Manual Review", "Unclassified"
+
+
+def recommended_action(kind: str, subtype: str, rhsas: list[str], cves: list[str], original_solution: str) -> str:
+    if kind == "RHEL Package" and rhsas:
+        return "Apply the applicable Red Hat advisory after confirming OS release, installed NEVRA, repositories, and maintenance-window approval."
+    if kind == "RHEL Package" and cves:
+        return "Check Red Hat CVE applicability and install the applicable security update after host verification."
+    if kind == "Configuration":
+        return MANUAL_FIXES.get(subtype, original_solution or "Apply and validate the required configuration change.")
+    if kind == "Third-party / Vendor":
+        return original_solution or f"Use the {subtype} security advisory and upgrade to the vendor-fixed release."
+    return original_solution or "Review manually and identify the authoritative vendor remediation."
+
+
+def build_command(kind: str, rhsas: list[str], cves: list[str]) -> str:
+    if kind != "RHEL Package":
+        return "Manual/configuration remediation — no RHSA command generated"
+    if rhsas:
+        joined = " ".join(f"--advisory={x}" for x in rhsas)
+        return f"sudo dnf upgrade --assumeno {joined}"
+    if cves:
+        joined = " ".join(f"--cve={x}" for x in cves)
+        return f"sudo dnf upgrade --assumeno {joined}"
+    return "sudo dnf updateinfo list updates security"
+
+
+def verification_command(kind: str, rhsas: list[str], cves: list[str]) -> str:
+    if kind == "RHEL Package" and rhsas:
+        return " ; ".join(f"dnf updateinfo info {x}" for x in rhsas[:5])
+    if kind == "RHEL Package" and cves:
+        return " ; ".join(f"dnf updateinfo list --available --cves {x}" for x in cves[:5])
+    if kind == "Configuration":
+        return "Run the relevant authenticated and unauthenticated configuration validation check"
+    return "Confirm installed version against the vendor-fixed version"
+
+
+def rollback_preview(kind: str) -> str:
+    if kind == "RHEL Package":
+        return "sudo dnf history info <transaction_id> ; sudo dnf history undo <transaction_id> --assumeno"
+    if kind == "Configuration":
+        return "Restore the pre-change configuration backup, validate syntax, then restart/reload only the affected service"
+    return "Vendor/application-specific rollback required — validate recovery method before change"
+
+
+def select_ai_context(df: pd.DataFrame, question: str, max_rows: int = 60) -> tuple[pd.DataFrame, str]:
+    q = (question or "").strip().lower()
+    work = df.copy()
+    reasons = []
+
+    # Exact identifiers first.
+    ids = set(m.upper() for m in CVE_RE.findall(question or ""))
+    rhsas = set(m.upper() for m in RHSA_RE.findall(question or ""))
+    ips = set(IP_RE.findall(question or ""))
+    if ids:
+        work = work[work["CVEs"].str.upper().apply(lambda x: any(i in x for i in ids))]
+        reasons.append("CVE match")
+    if rhsas:
+        work = work[work["RHSAs"].str.upper().apply(lambda x: any(a in x for a in rhsas))]
+        reasons.append("RHSA match")
+    if ips:
+        work = work[work["Host"].isin(ips)]
+        reasons.append("host match")
+
+    for sev in ["critical", "high", "medium", "low"]:
+        if sev in q:
+            target = sev.title()
+            work = work[work["Severity"].map(normalize_severity).eq(target)]
+            reasons.append(f"{target} severity")
+            break
+
+    if any(x in q for x in ["without rhsa", "no rhsa", "missing rhsa", "don't have rhsa", "do not have rhsa"]):
+        work = work[work["RHSAs"].eq("")]
+        reasons.append("missing RHSA")
+    if any(x in q for x in ["configuration", "config finding", "config issue"]):
+        work = work[work["Remediation Type"].eq("Configuration")]
+        reasons.append("configuration finding")
+    if "rhel" in q and "package" in q:
+        work = work[work["Remediation Type"].eq("RHEL Package")]
+        reasons.append("RHEL package finding")
+
+    # Free-text keyword narrowing for common package/vendor/finding questions.
+    skip = {"show","find","which","what","all","the","with","without","have","has","for","and","from","this","that","are","is","me","give","critical","high","medium","low","cve","cves","rhsa","rhsas","host","hosts","finding","findings","package","packages","vulnerability","vulnerabilities","remediation","patch","plan"}
+    words = [w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9_.+-]{2,}", q) if w not in skip]
+    if words and not (ids or rhsas or ips):
+        blob_cols = ["Finding", "CVEs", "RHSAs", "Vendor / Category", "Description", "Original Solution", "Assigned To", "Host"]
+        blob = work[blob_cols].astype(str).agg(" ".join, axis=1).str.lower()
+        keyword_mask = pd.Series(False, index=work.index)
+        used=[]
+        for w in words[:6]:
+            m=blob.str.contains(re.escape(w), na=False)
+            if m.any():
+                keyword_mask |= m
+                used.append(w)
+        if used and keyword_mask.any():
+            work = work[keyword_mask]
+            reasons.append("keywords: " + ", ".join(used))
+
+    # For broad questions, return a representative risk-first slice rather than the whole CSV.
+    if len(work) > max_rows:
+        rank = work["Severity"].map(normalize_severity).str.lower().map(SEVERITY_RANK).fillna(99)
+        work = work.assign(_rank=rank).sort_values(["_rank", "Finding ID", "Host"]).drop(columns="_rank").head(max_rows)
+        reasons.append(f"limited to {max_rows} rows")
+    return work, "; ".join(reasons) if reasons else "broad dashboard context"
+
+
+def ai_context_text(df: pd.DataFrame) -> str:
+    if df.empty:
+        return "No dashboard rows matched the deterministic filters."
+    cols = ["Finding ID", "Finding", "Host", "Severity", "Status", "CVEs", "RHSAs", "Remediation Type", "Vendor / Category", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command", "Assigned To", "Age"]
+    cols = [c for c in cols if c in df.columns]
+    safe = df[cols].fillna("").astype(str).drop_duplicates()
+    return safe.to_csv(index=False)
+
+
+def ask_groq(api_key: str, model: str, question: str, context: str, history: list[dict[str, str]]) -> str:
+    if Groq is None:
+        raise RuntimeError("The groq package is not installed. Run: pip install groq")
+    client = Groq(api_key=api_key)
+    system = """You are the read-only AI assistant inside a RHEL VAPT remediation dashboard.
+Use ONLY the supplied dashboard context for claims about hosts, findings, CVEs, RHSAs, severity, owners, commands, or status.
+Never invent an RHSA, fixed package version, reboot requirement, transaction ID, or host state.
+If the context does not contain the answer, say what is missing and recommend the exact verification step.
+Treat Preview Command as non-executing guidance. A rollback preview containing <transaction_id> is only a template; explain that the real ID exists after a DNF transaction.
+Do not claim that a host is patched or vulnerable merely because a CVE/RHSA appears in the VAPT sheet.
+Keep answers concise, operational, and suitable for Linux administrators. Prefer tables/bullets when useful.
+Do not provide destructive commands or commands that bypass approval controls.
+"""
+    messages=[{"role":"system","content":system}]
+    for m in history[-6:]:
+        if m.get("role") in {"user","assistant"}:
+            messages.append({"role":m["role"],"content":m["content"]})
+    messages.append({"role":"user","content":f"Question:\n{question}\n\nDashboard context (CSV):\n{context}"})
+    completion = client.chat.completions.create(
+        model=model, messages=messages, temperature=0.1, max_tokens=1200
+    )
+    return completion.choices[0].message.content or "No response returned."
+
+
+@st.cache_data(show_spinner=False)
+def parse_sheet(file_bytes: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
+    source = pd.read_csv(io.BytesIO(file_bytes))
+    source.columns = [str(c).strip() for c in source.columns]
+    records: list[dict[str, Any]] = []
+    for idx, row in source.iterrows():
+        name = str(row.get("Name", "") or "")
+        description = str(row.get("Description", "") or "")
+        solution = str(row.get("Solution", "") or "")
+        text = " ".join([name, description, solution])
+        cves = unique_matches(CVE_RE, text)
+        rhsas = unique_matches(RHSA_RE, text)
+        hosts = split_hosts(row.get("Host/Application", "")) or ["Unspecified"]
+        kind, subtype = classify(name, description, solution, rhsas)
+        action = recommended_action(kind, subtype, rhsas, cves, solution)
+        confidence = "High" if rhsas else ("Medium" if cves or kind == "Configuration" else "Low")
+        for host in hosts:
+            records.append({
+                "Source Row": idx + 1,
+                "Finding ID": row.get("ID", idx + 1),
+                "Finding": name,
+                "Host": host,
+                "Severity": str(row.get("Severity", "Unknown") or "Unknown").title(),
+                "Status": str(row.get("Status", "Unknown") or "Unknown"),
+                "Assigned To": str(row.get("Assigned To", "Unassigned") or "Unassigned"),
+                "Reported On": row.get("Reported On", ""),
+                "Age": row.get("Age", ""),
+                "CVEs": ", ".join(cves),
+                "RHSAs": ", ".join(rhsas),
+                "CVE Count": len(cves),
+                "RHSA Count": len(rhsas),
+                "Remediation Type": kind,
+                "Vendor / Category": subtype,
+                "Recommended Action": action,
+                "Preview Command": build_command(kind, rhsas, cves),
+                "Rollback Preview": rollback_preview(kind),
+                "Verification Command": verification_command(kind, rhsas, cves),
+                "Mapping Confidence": confidence,
+                "Original Solution": solution,
+                "Description": description,
+            })
+    detail = pd.DataFrame(records)
+    return source, detail
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_cve(cve: str) -> APIResult:
+    try:
+        response = requests.get(f"{API_BASE}/cve/{cve}.json", timeout=20, headers={"User-Agent": "RHEL-VAPT-Dashboard/1.0"})
+        response.raise_for_status()
+        return APIResult(True, response.json())
+    except Exception as exc:
+        return APIResult(False, error=str(exc))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_rhsa(rhsa: str) -> APIResult:
+    try:
+        response = requests.get(f"{API_BASE}/csaf/{rhsa}.json", timeout=25, headers={"User-Agent": "RHEL-VAPT-Dashboard/1.0"})
+        response.raise_for_status()
+        return APIResult(True, response.json())
+    except Exception as exc:
+        return APIResult(False, error=str(exc))
+
+
+def normalize_severity(value: str) -> str:
+    value = str(value).strip().title()
+    return {"Important": "High", "Moderate": "Medium"}.get(value, value if value else "Unknown")
+
+
+def extract_cve_summary(data: dict[str, Any]) -> dict[str, Any]:
+    releases = data.get("AffectedRelease") or []
+    states = data.get("PackageState") or []
+    advisories = []
+    fixed_packages = []
+    products = []
+    for release in releases:
+        product = release.get("ProductName")
+        if product:
+            products.append(product)
+        advisory = release.get("Advisory") or release.get("AdvisoryName")
+        if isinstance(advisory, dict):
+            advisory = advisory.get("Name") or advisory.get("URL")
+        if advisory:
+            match = RHSA_RE.search(str(advisory))
+            advisories.append(match.group(0).upper() if match else str(advisory))
+        package = release.get("Package")
+        if package:
+            fixed_packages.append(str(package))
+    for state in states:
+        product = state.get("ProductName")
+        if product:
+            products.append(product)
+    cvss3 = data.get("CVSS3") or {}
+    return {
+        "CVE": data.get("name") or data.get("CVE") or "",
+        "Red Hat Severity": data.get("ThreatSeverity") or "Unknown",
+        "Public Date": data.get("PublicDate") or "",
+        "CVSS3": cvss3.get("CVSS3BaseScore") or cvss3.get("score") or "",
+        "CWE": data.get("CWE") or "",
+        "Advisories": ", ".join(sorted(set(advisories))),
+        "Fixed Packages": ", ".join(sorted(set(fixed_packages))),
+        "Affected Products": "; ".join(sorted(set(products))),
+        "Mitigation": data.get("Mitigation") or "",
+    }
+
+
+def extract_rhsa_summary(data: dict[str, Any]) -> dict[str, Any]:
+    doc = data.get("document", {})
+    tracking = doc.get("tracking", {})
+    aggregate = doc.get("aggregate_severity", {})
+    vulnerabilities = data.get("vulnerabilities", []) or []
+    products = []
+    for branch in data.get("product_tree", {}).get("branches", []) or []:
+        if branch.get("name"):
+            products.append(branch["name"])
+    cves = [v.get("cve") for v in vulnerabilities if v.get("cve")]
+    return {
+        "RHSA": tracking.get("id") or "",
+        "Title": doc.get("title") or "",
+        "Severity": aggregate.get("text") or "Unknown",
+        "Initial Release": tracking.get("initial_release_date") or "",
+        "Current Release": tracking.get("current_release_date") or "",
+        "CVEs": ", ".join(cves),
+        "Product Families": "; ".join(products),
+    }
+
+
+def csv_download(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False).encode("utf-8")
+
+
+st.markdown(
+    '<div class="hero"><h1>RHEL VAPT Remediation Dashboard</h1><p>Upload a VAPT CSV, extract hosts/CVEs/RHSAs, search remediation, and verify Red Hat security intelligence.</p></div>',
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.header("Data source")
+    uploaded = st.file_uploader("Upload organizational VAPT CSV", type=["csv"])
+    use_sample = st.toggle("Use bundled sample", value=uploaded is None)
+    st.divider()
+    st.caption("The dashboard creates preview commands only. Validate applicability and approvals before making production changes.")
+    st.divider()
+    st.header("AI Assistant")
+    default_key = ""
+    try:
+        default_key = st.secrets.get("GROQ_API_KEY", "")
+    except Exception:
+        default_key = ""
+    groq_api_key = st.text_input("Groq API key", value=default_key, type="password", help="For Streamlit Cloud, store this as GROQ_API_KEY in App secrets instead of typing it each session.")
+    groq_model = st.selectbox("Groq model", ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"], index=0)
+
+if uploaded is not None:
+    file_bytes = uploaded.getvalue()
+    source_label = uploaded.name
+elif use_sample:
+    with open("sample_vapt.csv", "rb") as fh:
+        file_bytes = fh.read()
+    source_label = "sample_vapt.csv"
+else:
+    st.info("Upload a CSV or enable the bundled sample to begin.")
+    st.stop()
+
+try:
+    raw_df, detail_df = parse_sheet(file_bytes)
+except Exception as exc:
+    st.error(f"Could not read the CSV: {exc}")
+    st.stop()
+
+required = {"Name", "Severity", "Host/Application"}
+missing = required - set(raw_df.columns)
+if missing:
+    st.error(f"Missing required columns: {', '.join(sorted(missing))}")
+    st.stop()
+
+# Filters
+with st.sidebar:
+    st.header("Filters")
+    search = st.text_input("Search CVE, RHSA, host or finding")
+    severities = st.multiselect("Severity", sorted(detail_df["Severity"].dropna().unique()), default=[])
+    remediation_types = st.multiselect("Remediation type", sorted(detail_df["Remediation Type"].unique()), default=[])
+    assignees = st.multiselect("Assigned to", sorted(detail_df["Assigned To"].unique()), default=[])
+
+filtered = detail_df.copy()
+if search:
+    mask = filtered.astype(str).apply(lambda col: col.str.contains(search, case=False, na=False)).any(axis=1)
+    filtered = filtered[mask]
+if severities:
+    filtered = filtered[filtered["Severity"].isin(severities)]
+if remediation_types:
+    filtered = filtered[filtered["Remediation Type"].isin(remediation_types)]
+if assignees:
+    filtered = filtered[filtered["Assigned To"].isin(assignees)]
+
+unique_cves = sorted({c for text in detail_df["CVEs"] for c in [x.strip() for x in text.split(",")] if c})
+unique_rhsas = sorted({a for text in detail_df["RHSAs"] for a in [x.strip() for x in text.split(",")] if a})
+
+m1, m2, m3, m4, m5, m6 = st.columns(6)
+m1.metric("Findings", raw_df["ID"].nunique() if "ID" in raw_df else len(raw_df))
+m2.metric("Hosts", detail_df["Host"].nunique())
+m3.metric("Host assignments", len(detail_df))
+m4.metric("Unique CVEs", len(unique_cves))
+m5.metric("Unique RHSAs", len(unique_rhsas))
+m6.metric("Needs manual/config", int(detail_df["Remediation Type"].ne("RHEL Package").sum()))
+
+st.caption(f"Loaded **{source_label}** · {len(raw_df)} source rows · parsed {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+
+tabs = st.tabs(["Overview", "Remediation Queue", "Host View", "CVE / RHSA Lookup", "AI Assistant", "Source Findings", "Data Quality"])
+
+with tabs[0]:
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Assignments by severity")
+        sev = detail_df.assign(Severity=detail_df["Severity"].map(normalize_severity)).groupby("Severity").size().reset_index(name="Assignments")
+        st.bar_chart(sev.set_index("Severity"))
+    with right:
+        st.subheader("Remediation classification")
+        rem = detail_df.groupby("Remediation Type").size().reset_index(name="Assignments")
+        st.bar_chart(rem.set_index("Remediation Type"))
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Top affected hosts")
+        top_hosts = detail_df.groupby("Host").size().sort_values(ascending=False).head(15).rename("Findings").reset_index()
+        st.dataframe(top_hosts, use_container_width=True, hide_index=True)
+    with right:
+        st.subheader("Workload by assignee")
+        owner = detail_df.groupby("Assigned To").agg(Assignments=("Finding ID", "size"), Hosts=("Host", "nunique"), Findings=("Finding ID", "nunique")).reset_index()
+        st.dataframe(owner, use_container_width=True, hide_index=True)
+
+with tabs[1]:
+    st.subheader("Searchable remediation queue")
+    display_cols = ["Finding ID", "Finding", "Host", "Severity", "Status", "CVEs", "RHSAs", "Remediation Type", "Vendor / Category", "Recommended Action", "Preview Command", "Rollback Preview", "Mapping Confidence", "Assigned To"]
+    st.dataframe(filtered[display_cols], use_container_width=True, hide_index=True, height=570)
+    st.download_button("Download enriched remediation CSV", data=csv_download(filtered), file_name="enriched_vapt_remediation.csv", mime="text/csv")
+
+with tabs[2]:
+    st.subheader("Host-centric view")
+    host = st.selectbox("Select a host", sorted(detail_df["Host"].unique()))
+    host_df = detail_df[detail_df["Host"] == host]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Findings", host_df["Finding ID"].nunique())
+    c2.metric("CVEs", len({x.strip() for v in host_df["CVEs"] for x in v.split(",") if x.strip()}))
+    c3.metric("RHSAs", len({x.strip() for v in host_df["RHSAs"] for x in v.split(",") if x.strip()}))
+    c4.metric("Package findings", int(host_df["Remediation Type"].eq("RHEL Package").sum()))
+    st.dataframe(host_df[["Finding ID", "Finding", "Severity", "CVEs", "RHSAs", "Remediation Type", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command"]], use_container_width=True, hide_index=True)
+    plan = host_df[["Finding ID", "Finding", "Severity", "Recommended Action", "Preview Command", "Rollback Preview", "Verification Command"]].drop_duplicates()
+    st.download_button("Export host remediation plan", csv_download(plan), f"{host.replace('.', '_')}_remediation_plan.csv", "text/csv")
+
+with tabs[3]:
+    st.subheader("Official Red Hat security-data lookup")
+    lookup_type = st.radio("Lookup", ["CVE", "RHSA"], horizontal=True)
+    if lookup_type == "CVE":
+        default_cve = unique_cves[0] if unique_cves else "CVE-2024-6387"
+        cve = st.text_input("CVE ID", value=default_cve).strip().upper()
+        if st.button("Fetch CVE intelligence", type="primary"):
+            if not CVE_RE.fullmatch(cve):
+                st.error("Enter a valid CVE such as CVE-2024-6387.")
+            else:
+                with st.spinner("Querying Red Hat Security Data API..."):
+                    result = fetch_cve(cve)
+                if result.ok and isinstance(result.data, dict):
+                    summary = extract_cve_summary(result.data)
+                    st.dataframe(pd.DataFrame([summary]), use_container_width=True, hide_index=True)
+                    with st.expander("Raw API response"):
+                        st.json(result.data)
+                else:
+                    st.error(f"Lookup failed: {result.error}")
+    else:
+        default_rhsa = unique_rhsas[0] if unique_rhsas else "RHSA-2025:0001"
+        rhsa = st.text_input("RHSA ID", value=default_rhsa).strip().upper()
+        if st.button("Fetch RHSA intelligence", type="primary"):
+            if not RHSA_RE.fullmatch(rhsa):
+                st.error("Enter a valid advisory such as RHSA-2025:1234.")
+            else:
+                with st.spinner("Querying Red Hat CSAF data..."):
+                    result = fetch_rhsa(rhsa)
+                if result.ok and isinstance(result.data, dict):
+                    summary = extract_rhsa_summary(result.data)
+                    st.dataframe(pd.DataFrame([summary]), use_container_width=True, hide_index=True)
+                    with st.expander("Raw CSAF response"):
+                        st.json(result.data)
+                else:
+                    st.error(f"Lookup failed: {result.error}")
+    st.info("Official advisory data indicates that a fix exists; it does not by itself prove that a specific host is affected. Confirm the RHEL release, installed package NEVRA, architecture, and enabled repositories.")
+
+with tabs[4]:
+    st.subheader("AI Assistant")
+    st.caption("Ask natural-language questions about the uploaded VAPT data. Python narrows the relevant rows first; only that context is sent to Groq.")
+    if "ai_messages" not in st.session_state:
+        st.session_state.ai_messages = []
+
+    quick_cols = st.columns(4)
+    quick_questions = [
+        "Which critical findings have no RHSA?",
+        "Which hosts have the most findings?",
+        "Summarize RHEL package remediation work.",
+        "Which findings require manual or configuration remediation?",
+    ]
+    for i, q in enumerate(quick_questions):
+        if quick_cols[i].button(q, use_container_width=True):
+            st.session_state.ai_pending_question = q
+
+    for msg in st.session_state.ai_messages[-10:]:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    typed_question = st.chat_input("Ask about CVEs, RHSAs, hosts, severity, owners, remediation, or rollback preview")
+    question = typed_question or st.session_state.pop("ai_pending_question", None)
+    if question:
+        with st.chat_message("user"):
+            st.markdown(question)
+        st.session_state.ai_messages.append({"role": "user", "content": question})
+        context_df, filter_reason = select_ai_context(detail_df, question)
+        with st.expander(f"Context selected: {len(context_df)} row(s) · {filter_reason}"):
+            preview_cols = ["Finding ID", "Finding", "Host", "Severity", "CVEs", "RHSAs", "Remediation Type", "Assigned To"]
+            st.dataframe(context_df[preview_cols].head(60), use_container_width=True, hide_index=True)
+        if not groq_api_key:
+            answer = "Add a Groq API key in the sidebar (or set `GROQ_API_KEY` in Streamlit secrets) to enable AI responses. The dashboard filtering and context selection are already working."
+        else:
+            try:
+                with st.spinner("Analyzing selected VAPT context..."):
+                    prior = st.session_state.ai_messages[:-1]
+                    answer = ask_groq(groq_api_key, groq_model, question, ai_context_text(context_df), prior)
+            except Exception as exc:
+                answer = f"AI request failed: {exc}"
+        with st.chat_message("assistant"):
+            st.markdown(answer)
+        st.session_state.ai_messages.append({"role": "assistant", "content": answer})
+
+    st.info("Safety boundary: the assistant reads and generates guidance only. It does not SSH to hosts, apply patches, reboot systems, or execute rollback.")
+
+with tabs[5]:
+    st.subheader("Original uploaded findings")
+    st.dataframe(raw_df, use_container_width=True, hide_index=True, height=570)
+    st.download_button("Download normalized source CSV", csv_download(raw_df), "normalized_source_findings.csv", "text/csv")
+
+with tabs[6]:
+    no_refs = detail_df[(detail_df["CVEs"].eq("")) & (detail_df["RHSAs"].eq(""))]
+    package_no_refs = detail_df[(detail_df["Remediation Type"].eq("RHEL Package")) & detail_df["CVEs"].eq("") & detail_df["RHSAs"].eq("")]
+    low_conf = detail_df[detail_df["Mapping Confidence"].eq("Low")]
+    q1, q2, q3 = st.columns(3)
+    q1.metric("Rows without CVE/RHSA", len(no_refs))
+    q2.metric("RHEL rows without references", len(package_no_refs))
+    q3.metric("Low-confidence mappings", len(low_conf))
+    st.subheader("Items requiring enrichment or manual review")
+    st.dataframe(no_refs[["Finding ID", "Finding", "Host", "Severity", "Remediation Type", "Vendor / Category", "Original Solution"]], use_container_width=True, hide_index=True)
+
+st.divider()
+st.caption("RHEL VAPT Dashboard · Read-only remediation planning + Groq AI Assistant · API results cached for one hour")
